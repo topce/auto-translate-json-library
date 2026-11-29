@@ -1,6 +1,6 @@
 {
   "name": "auto-translate-json-library",
-  "version": "2.3.2",
+  "version": "2.4.0",
   "type": "module",
   "description": "Automatically translates JSON language files to other languages using Google Translate, AWS, Azure, DeepL, OpenAI, Hugging Face (cloud & local) or local OpenAI compatible server",
   "main": "./build/src/index.js",
@@ -11,29 +11,39 @@
   "types": "./build/src/index.d.ts",
   "files": [
     "build/src",
-    "build/package.json",
-    "README.MD"
+    "README.MD",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "homepage": "https://github.com/topce/auto-translate-json-library#readme",
+  "bugs": {
+    "url": "https://github.com/topce/auto-translate-json-library/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "prepare": "tsc",
+    "prepare": "npm run build",
     "prepack": "npm run build",
-    "build": "tsc",
-    "build:go": "tsgo --skipLibCheck",
-    "build:run": "ts-node ./build/src/index.js --pivotTranslation=./tests/translations/en.json",
-    "debug": "ts-node src/index.ts --pivotTranslation=./tests/translations/en.json",
-    "release:check": "npm test && npm pack --dry-run",
+    "clean": "node -e \"require('node:fs').rmSync('build',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc",
+    "build:run": "node ./build/src/bin/cli.js --pivotTranslation=./tests/translations/en.json",
+    "debug": "npm run build && node ./build/src/bin/cli.js --pivotTranslation=./tests/translations/en.json",
+    "release:check": "npm run lint && npm run build && npm test && npm pack --dry-run",
+    "prepublishOnly": "npm run build && npm test",
+    "pretest": "npm run build",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
-    "test:watch": "jest --watch",
-    "test:coverage": "jest --coverage",
+    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch",
+    "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
     "lint": "biome check ./src --max-diagnostics 1000",
     "lint-fix": "biome check ./src --write",
     "lint-fix-all": "biome check --write --unsafe ./src",
     "format": "biome format ./src",
     "format-fix": "biome format ./src --write",
-    "start": "ts-node src/index.ts"
+    "start": "node ./build/src/bin/cli.js"
   },
   "keywords": [
     "translate",
@@ -128,43 +138,42 @@
   ],
   "license": "MIT",
   "devDependencies": {
-    "@biomejs/biome": "2.5.6",
-    "@topce/native-preview": "7.0.3",
+    "@biomejs/biome": "2.6.9",
+    "@swc/core": "1.16.22",
+    "@swc/jest": "0.2.39",
     "@types/gettext-parser": "9.0.0",
     "@types/jest": "30.0.0",
     "@types/minimist": "1.2.5",
-    "@types/node": "26.1.2",
+    "@types/node": "26.6.11",
     "@types/properties-parser": "0.3.3",
     "@types/yargs": "17.0.35",
-    "jest": "30.4.2",
-    "ts-jest": "29.4.12",
-    "ts-node": "10.9.2",
-    "typescript": "6.0.3"
+    "jest": "30.5.2",
+    "typescript": "7.0.2"
   },
   "dependencies": {
-    "@aws-sdk/client-translate": "3.1100.0",
-    "@google-cloud/translate": "9.4.2",
-    "@huggingface/inference": "^4.13.24",
+    "@aws-sdk/client-translate": "3.1179.0",
+    "@google-cloud/translate": "10.3.0",
+    "@huggingface/inference": "^4.13.33",
     "@huggingface/transformers": "^4.3.2",
-    "@types/js-yaml": "4.0.9",
     "axios": "1.21.1",
     "csv-parser": "3.2.1",
     "csv-writer": "1.6.0",
-    "deepl-node": "1.28.1",
-    "dotenv": "17.4.2",
+    "deepl-node": "2.0.0",
+    "dotenv": "18.0.10",
     "fast-xml-parser": "5.12.1",
     "form-data": "4.0.6",
-    "gettext-parser": "9.1.1",
-    "js-yaml": "4.3.2",
+    "gettext-parser": "10.0.0",
+    "js-yaml": "5.5.0",
     "minimist": "1.2.8",
-    "openai": "7.3.0",
+    "openai": "7.65.0",
     "picocolors": "1.1.1",
     "properties-parser": "0.6.0",
     "sharp": "^0.35.6",
-    "uuid": "14.0.1",
-    "yargs": "18.1.0"
+    "uuid": "14.0.3",
+    "yargs": "18.2.0"
   },
   "overrides": {
-    "glob@^10": "^14.0.6"
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.9"
   }
 }

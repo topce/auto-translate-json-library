@@ -72,6 +72,9 @@ This major release brings comprehensive improvements including:
 npm i auto-translate-json-library
 ```
 
+Requires **Node.js 22 or newer** (enforced via `engines` in `package.json`).
+The package is ESM-only (`"type": "module"`) and ships TypeScript declarations.
+
 ### Basic Usage
 
 ```typescript
@@ -276,10 +279,10 @@ After that, GitHub Actions can publish with OIDC and `--provenance`, with no npm
 
 ### Release flow
 
-1. Bump `version` in `package.json`.
-2. Run `npm run release:check` locally.
+1. Bump `version` in `package.json` and add a `CHANGELOG.md` entry.
+2. Run `npm run release:check` locally (lint + tests + `npm pack --dry-run`).
 3. Commit and push to `master`.
-4. Create and push a version tag such as `v2.0.4`.
+4. Create and push a version tag that matches `package.json` exactly.
 
 ```shell
 git tag v2.0.4
@@ -288,11 +291,14 @@ git push origin v2.0.4
 
 The publish workflow will then:
 
-- install with `npm ci`
-- run tests
+- install with `npm ci` on Node 22
+- run `npm run lint`
+- run the test suite
 - build the package
 - run `npm pack --dry-run`
 - publish to npm with provenance
+
+`npm publish` is additionally guarded by a `prepublishOnly` hook that builds and tests, so a manual publish cannot ship an untested build.
 
 ### Local dry run
 
@@ -456,7 +462,46 @@ atj translations/en.json -e google --json --format json
 
 # Capture all logs and performance metrics
 atj translations/en.json -e openai --json | jq '.performance.totalMs'
+
+# Inspect available formats as data
+atj --list-formats --json | jq -r '.formats[].format'
 ```
+
+`--json` always writes exactly one parseable document to stdout and never anything
+else, including on failure. Exit code `0` means success, `1` means failure.
+
+```jsonc
+// success
+{
+  "command": "translate",
+  "version": "2.3.2",
+  "timestamp": "2026-11-29T08:50:11.407Z",
+  "input": { "path": "/abs/en.json", "mode": "file", "engine": "openai", "sourceLocale": "en", "format": "auto", "keepTranslations": true, "keepExtraTranslations": false },
+  "performance": { "startTime": 1763970000000, "endTime": 1763970001234, "totalMs": 1234 },
+  "logs": [ { "type": "log", "message": "…", "timestamp": 1763970000100 } ],
+  "status": "success",
+  "message": "Translation completed successfully"
+}
+
+// failure (validation, credentials, or a thrown translation error)
+{
+  "command": "translate",
+  "version": "2.3.2",
+  "timestamp": "2026-11-29T08:50:12.001Z",
+  "input": { "path": "/abs/en.json", "mode": "file", "engine": "openai", "sourceLocale": "en", "format": "auto", "keepTranslations": true, "keepExtraTranslations": false },
+  "status": "error",
+  "error": "OpenAI API key not found in environment variable ATJ_OPEN_AI_SECRET_KEY",
+  "hints": [ "For OpenAI: Set ATJ_OPEN_AI_SECRET_KEY to your OpenAI API key" ],
+  "logs": []
+}
+```
+
+`--help` is always human-readable text. Add `--debug` (`-d`) to include a `stack`
+field on errors.
+
+> Note: the library recovers from per-locale provider failures internally, so a run
+> where every locale was skipped can still report `"status": "success"` — the
+> recovery details are in `logs`.
 
 #### Lazy Loading in Action
 ```shell
@@ -574,12 +619,17 @@ Clone repo and use the following commands:
 ```shell
 npm i
 npm run build
-node ./build/src/index.js --pivotTranslation=./tests/translations/en.json
+node ./build/src/bin/cli.js --pivotTranslation=./tests/translations/en.json
 ```
 
 After some time you should see es.json file with translation.
 
 ### Development Workflow
+
+The build uses **TypeScript 7** (the native compiler) via `tsc`; tests are transpiled
+with **SWC** (`@swc/jest`) because TS 7 no longer exposes the JS compiler API that
+`ts-jest`/`ts-node` depend on. `tsc` still type-checks both `src/` and `tests/` on
+every build, so `npm run build` is the type-check gate.
 
 ```shell
 # Install dependencies

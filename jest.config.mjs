@@ -1,16 +1,18 @@
 export default {
-  preset: 'ts-jest/presets/default-esm',
   testEnvironment: 'node',
   extensionsToTreatAsEsm: ['.ts'],
   transform: {
-    '^.+\\.ts$': ['ts-jest', {
-      useESM: true,
-      tsconfig: {
-        module: 'esnext',
-        moduleResolution: 'bundler',
-        rootDir: '.',
-        ignoreDeprecations: '6.0'
-      }
+    // Tests are transpiled with SWC: TypeScript 7 (the native compiler) no
+    // longer exposes the JS compiler API that ts-jest needs, and ts-jest's
+    // peer range is `>=4.3 <7`. `tsc` (TS 7) still does all type checking,
+    // including for the test files, because tsconfig.json includes them.
+    '^.+\\.ts$': ['@swc/jest', {
+      jsc: {
+        parser: { syntax: 'typescript' },
+        target: 'es2022',
+        keepClassNames: true,
+      },
+      module: { type: 'es6' },
     }],
   },
   transformIgnorePatterns: [

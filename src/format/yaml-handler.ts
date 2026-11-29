@@ -30,10 +30,26 @@ export class YamlHandler implements IFormatHandler {
 
   parse(content: string): EnhancedTranslationFile {
     try {
-      const parsed = yaml.load(content, {
-        schema: yaml.DEFAULT_SCHEMA,
-        json: false, // Allow YAML-specific features
-      });
+      let parsed: unknown;
+      try {
+        parsed = yaml.load(content, {
+          // js-yaml 5 renamed DEFAULT_SCHEMA; CORE_SCHEMA is the loader default
+          // and rejects the YAML 1.1-only types we do not want to accept.
+          schema: yaml.CORE_SCHEMA,
+          json: false, // Allow YAML-specific features
+        });
+      } catch (error) {
+        // js-yaml 5 throws for sources without a document node (empty,
+        // whitespace-only or comment-only input) where js-yaml 4 returned
+        // undefined. Surface the same friendly error as before.
+        if (
+          error instanceof yaml.YAMLException &&
+          error.reason.startsWith("expected a document")
+        ) {
+          throw new Error("YAML file is empty or contains only null/undefined");
+        }
+        throw error;
+      }
 
       if (parsed === null || parsed === undefined) {
         throw new Error("YAML file is empty or contains only null/undefined");
@@ -91,7 +107,9 @@ export class YamlHandler implements IFormatHandler {
         lineWidth: -1, // Disable line wrapping
         noRefs: true, // Disable references
         sortKeys: false, // Preserve key order
-        schema: yaml.DEFAULT_SCHEMA,
+        // js-yaml 5 renamed DEFAULT_SCHEMA; DUMP_SCHEMA quotes every value that
+        // any YAML 1.1/1.2 parser could read as a non-string type.
+        schema: yaml.DUMP_SCHEMA,
       };
 
       // Preserve formatting if requested

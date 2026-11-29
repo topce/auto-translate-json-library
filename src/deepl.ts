@@ -64,7 +64,8 @@ export class DeepLTranslate implements ITranslate {
 
     let result = "";
 
-    const translator = new deepl.Translator(this.subscriptionKey, {
+    // deepl-node 2.x renamed `Translator` to `DeepLClient`.
+    const translator = new deepl.DeepLClient(this.subscriptionKey, {
       serverUrl: this.endpoint,
       minTimeout: 10000,
       maxRetries: 5,

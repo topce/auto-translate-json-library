@@ -5,32 +5,102 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.3.2] - 2026-11-29
+## [2.4.0] - 2026-11-29
+
+> 2.3.2 was prepared but never published to npm; its changes are folded into this
+> release together with the CLI/toolchain work.
+
+### ⚠️ Upgrade notes
+
+- **Node.js 22 or newer is required** (`engines` is now declared and enforced by
+  npm). The floor was already implicit — `openai@7` requires Node 22 — but it is
+  now stated.
+- **Importing the package no longer has side effects.** `import { translate } from
+  'auto-translate-json-library'` used to load `.env`, parse the *host process's*
+  `process.argv`, and print the configuration to stdout. Pass configuration
+  explicitly to `translate(file, config)`; the CLI still reads `.env` and argv.
+- **`atj --json` output is now a stable contract** (see below). Anything that
+  parsed stdout itself should now be able to just `JSON.parse` it.
+
+### 🧹 Library Entry & Packaging
+
+#### Fixed
+- **`--json` now emits a single machine-readable document on *every* exit path.** The envelope used to be produced only inside `main()` after console capture was installed, so every pre-flight failure — missing API key, invalid `--engine`/`--format`/`--mode`, missing or unusable input path, credential errors for all eight engines — printed coloured human text (or nothing at all on stdout) and exited 1. Automation doing `atj --json … | jq .status` got a parse error instead of `"error"`.
+- **One failure path (`exitWithError`) replaced ~17 scattered `console.error(...) + process.exit(1)` sites**, so text mode and JSON mode cannot drift apart again. The success envelope is unchanged; failures now use the same shape: `{ command, version, timestamp, input, status: "error", error, hints?, performance?, logs }`.
+- **`--json --list-formats` returns data instead of a help screen**: `{ command: "list-formats", version, formats: [{ format, extensions, description }] }`. `--help` stays human-readable text by design.
+- **Piped output can no longer be truncated**: the JSON document is written with `writeSync(1, …)` before `process.exit()`, so a slow reader of `atj --json … | …` cannot lose the tail (verified byte-identical through a 1 s-delayed consumer).
+- **Captured `logs` are ANSI-free**, so the whole document stays valid JSON even under `FORCE_COLOR=1`.
+- **Stack traces are opt-in** via the new `--debug` / `-d` flag; JSON payloads sent to agents/CI no longer leak absolute filesystem paths by default.
+- **DeepL `deepLPro` credential errors went to stdout** (`console.log`) instead of stderr; unified with every other error.
+- **`index.ts` no longer has import-time side effects**: importing the package used to run `.env` loading, `minimist` parsing of the *consumer's* `process.argv`, and `console.log(config)` — so a plain `import { translate } from 'auto-translate-json-library'` printed configuration noise into the host app's stdout and, if the host process happened to receive `--pivotTranslation`, could kick off a translation run. The entry point now only exports `translate` and the `Configuration` type. All environment/CLI wiring stays in the CLI (`src/bin/cli.ts`), which is where `process.argv` and `.env` belong.
+
+#### Changed
+- **`atj --json` stdout is now valid JSON**: the dotenv v17 banner (`◇ injected env ...`) and the `🔨 Auto translate json cli v…` banner used to be printed to stdout before the JSON envelope, so piping `--json` output into `jq`/an LLM failed to parse. dotenv is now loaded with `quiet: true`, the version banner is suppressed in JSON mode, and every exit path (success or failure) goes through one emitter.
+- **`engines.node` is now `>=22.0.0`** (was undeclared). `openai@7` requires Node 22 and `yargs@18` requires `^20.19 || ^22.12 || >=23`, so Node 22 is the real floor; declaring it stops EBADENGINE warnings at install time.
+- **Publish workflow now runs on Node 22** and gates the release on `npm run lint` + `npm test` before building and publishing.
+- **Removed `NODE_AUTH_TOKEN` from the publish workflow**: the package publishes via npm trusted publishing (OIDC); an empty/expired `NPM_TOKEN` secret would silently break provenance publishing.
+- **Removed `npm pkg fix` from the workflow**: it rewrote `package.json` after the packed-artifact dry run, so the tarball that was verified was not the tarball that shipped.
+
+#### Packaging
+- **Added a `LICENSE` file** (MIT). `package.json` declared MIT but the repository shipped no license text.
+- **Stopped shipping `build/package.json`**: it was an untracked, gitignored leftover that duplicated `name`/`main`/`files` with a stale version and does not exist in a clean CI checkout, so the tarball was not reproducible. The root `package.json` already provides `"type": "module"`.
+- **`CHANGELOG.md` is now included** in the published package.
+- **`@types/js-yaml` moved to `devDependencies`** (it was leaking a type-only package to every consumer).
+- **Added `homepage` and `bugs` metadata** so the npm page links to the repo and issue tracker.
+- **`tsconfig.json` now sets `noEmitOnError: true`**, so a type error can no longer produce a broken-but-publishable build.
+- **`build/` is cleaned before every compile** (`npm run build` = `clean` + `tsc`), and `pretest` rebuilds first, so the CLI integration tests can never run against stale `build/src/bin/cli.js` output.
+- **Dev scripts now point at the CLI entry point** (`src/bin/cli.ts` / `build/src/bin/cli.js`) instead of `src/index.ts`, which no longer has CLI side effects.
+
+#### Known issues (not fixed in this release)
+- ~~`--json` only emits JSON on the success path~~ — **fixed**, see above.
+- **`--json` can report `"status": "success"` even when nothing was translated.** `translate()` resolves after its validation/error-recovery layer skips or falls back per locale, so the CLI cannot tell "all locales translated" from "every locale skipped" (e.g. an unreachable provider still yields `success` with the recovery messages in `logs`). A truthful status needs `translate()` to return a result/summary object — a library API change, not a CLI fix.
+- ~~The `overrides` workaround does not protect consumers~~ — **resolved** by the `@google-cloud/translate` 10 upgrade, which removed `google-gax`'s `rimraf → glob@10` chain: a clean consumer install of the tarball now audits clean. The remaining `glob`/`minimatch` overrides only cover the dev tree (Jest).
+
+### ⬆️ Toolchain & Dependencies (TypeScript 7)
+
+#### Toolchain
+- **TypeScript `6.0.3` → `7.0.2`** (the native/Go compiler). `npm run build` is now `tsc` from TS 7; `noEmitOnError` keeps it a hard gate.
+- **Removed `@topce/native-preview` and the `build:go` script** — the `tsgo` preview fork existed only because the native compiler was not yet released as `typescript`; TS 7 ships it directly, so the extra dependency is gone.
+- **`ts-jest` → `@swc/jest`.** TypeScript 7's package root exports only `{ version, versionMajorMinor }` — it no longer exposes the JS compiler API (`ts.createProgram`, …) that ts-jest requires, and ts-jest's peer range is `>=4.3 <7`. Tests are now transpiled by SWC. Type checking is unchanged: `tsconfig.json` has no `include`/`exclude`, so `tsc` still type-checks `src/` **and** `tests/` on every build.
+- **Removed `ts-node`** (same compiler-API dependency). `npm run debug` / `npm run start` / `npm run build:run` now run the compiled CLI (`node build/src/bin/cli.js`); `debug` rebuilds first.
+- **`npm run test:watch` and `npm run test:coverage` were broken** (they invoked `jest` without `--experimental-vm-modules`, so every ESM suite failed to parse). All three jest scripts now use the same `node --experimental-vm-modules …` invocation.
+
+#### Dependency majors
+- **`@google-cloud/translate` `9.4.2` → `10.3.0`** (requires Node ≥22; the `v2` client API used here is unchanged)
+- **`deepl-node` `1.28.1` → `2.0.0`** — `Translator` was renamed to `DeepLClient` (`src/deepl.ts`); `serverUrl`/`minTimeout`/`maxRetries` options and `translateText()` signature are unchanged
+- **`js-yaml` `4.3.2` → `5.5.0`** — `DEFAULT_SCHEMA` no longer exists: loaders default to `CORE_SCHEMA`, and `DUMP_SCHEMA` is the safe dumping schema (`src/format/yaml-handler.ts`). Empty/whitespace/comment-only documents now throw instead of returning `undefined`, so that case is translated back into the existing "YAML file is empty" error.
+- **`gettext-parser` `9.1.1` → `10.0.0`** (ESM-only; `po.parse` / `po.compile` unchanged)
+- **`dotenv` `17.4.2` → `18.0.10`** (`config({ quiet: true })` still supported)
+- **`@aws-sdk/client-translate` → `3.1179.0`**, **`openai` → `7.65.0`**, **`@huggingface/inference` → `^4.13.33`**, **`uuid` → `14.0.3`**, **`yargs` → `18.2.0`**
+- **Dev**: `jest` → `30.5.2`, `@biomejs/biome` → `2.6.9`, `@types/node` → `26.6.11`
+- **Removed `@types/js-yaml`** — js-yaml 5 ships its own type declarations, which would otherwise conflict
+
+#### Overrides
+- `glob` is now overridden for **all** versions (`^14.0.6`), not just `glob@^10`: Jest 30.5.2 pulls the vulnerable `glob@13` and `test-exclude` pulls `glob@10`, and both fall in the `9.0.0 - 14.0.1` advisory range.
+- Added `minimatch: ^11.0.9`, which lifts the vulnerable `minimatch@10.x` under `test-exclude`.
+- With these, a full `npm audit` (dev tree included, not just `--omit=dev`) reports **0 vulnerabilities**.
 
 ### 🔒 Security & Dependency Updates
 
-All open Dependabot alerts resolved (0 remaining) and `npm audit` now reports **0 vulnerabilities**.
+All open Dependabot alerts resolved (0 remaining). `npm audit` reports **0 vulnerabilities** both in this repository (dev tree included) and in a clean consumer install of the packed tarball — the `@google-cloud/translate` 10 upgrade dropped `google-gax`'s `rimraf → glob@10` chain, so the advisories that previously affected downstream installs are gone.
 
 #### Updated Dependencies
 - **axios**: `1.19.0` → `1.21.1` (with `follow-redirects` `1.16.0` → `1.16.3`)
 - **fast-xml-parser**: `5.10.1` → `5.12.1`
-- **js-yaml**: `4.3.1` → `4.3.2` (dev transitive copy `3.15.1` → `3.15.2`)
 - **sharp**: `0.35.3` → `0.35.6`
 - **@huggingface/transformers**: `4.2.0` → `4.3.2` (removes the second, vulnerable `sharp@0.34.5` copy)
-- **deepl-node**: `1.27.0` → `1.28.1` (security release: `adm-zip@0.6.1`, `axios@1.20.0`)
-- **adm-zip**: `0.5.18` → `0.6.1` (transitive)
-- **handlebars**: `4.7.9` → `4.7.10` (dev, transitive)
-- **brace-expansion**: `1.1.18` / `2.1.4` → `1.1.22` / `2.1.8` (dev, transitive)
-- **@grpc/grpc-js**: `1.14.4` → `1.14.7` (transitive)
-
-#### Overrides
-- `glob@^10` → `^14.0.6`: Jest 30 and `google-gax`'s `rimraf` pin `glob ^10`, which has no patched release for GHSA-3g3m-2fjr-6pw4. `glob@14` still exposes the `glob.sync` API Jest uses and pulls patched `minimatch@11.0.9`. Remove this override once Jest and `google-gax` widen their ranges.
+- **adm-zip**, **handlebars**, **brace-expansion**, **@grpc/grpc-js**: transitive updates from the Dependabot sweep
+- Every package is now on its latest release; the majors are listed in the toolchain section above.
 
 #### Verification
-- `npm audit`: 0 vulnerabilities
+- `npm audit`: 0 vulnerabilities (repo, dev tree included) and 0 in a clean consumer install
 - None of the 48 Dependabot alert ranges match an installed version
-- `npm run build` (tsc) succeeds
-- All 478 tests pass (12 suites)
+- `npm run build` (`tsc` 7.0.2, native compiler) succeeds
+- All 486 tests pass (12 suites), also under `npm run test:coverage`
+- `npm run release:check` (lint + build + tests + `npm pack --dry-run`) passes; tarball contains only `build/src`, `README.MD`, `CHANGELOG.md`, `LICENSE` and `package.json` (no sources, tests, coverage, demo or `.env` files)
+- The packed `2.4.0` tarball was installed into an empty project and smoke-tested: `atj -v`, `atj --json -v`, `atj --list-formats`, `atj --json --list-formats`, and all failure paths (missing/invalid credentials, engine, format, mode, path) return `JSON.parse`-able documents with the right exit codes; `npm audit` in that consumer project reports 0 vulnerabilities.
+- `import { translate } from 'auto-translate-json-library'` produces no stdout output; the installed `atj` / `auto-translate-json-library` binaries report `v2.3.2` and print valid help from a packed-and-installed tarball
+- The packed tarball was installed into an empty project and smoke-tested (`--version`, `--help`, `--json`, library import)
 
 ## [2.3.1] - 2026-07-31
 

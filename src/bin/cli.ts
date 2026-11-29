@@ -1,18 +1,44 @@
 #!/usr/bin/env node
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { InferenceProviderOrPolicy } from "@huggingface/inference";
+import { config as dotenvConfig } from "dotenv";
 import minimist from "minimist";
 import c from "picocolors";
-import packageJson from "../../package.json" with { type: "json" };
-
-const { version } = packageJson;
-
-import { config as dotenvConfig } from "dotenv";
 import type { Configuration } from "../config.js";
 
-dotenvConfig();
+/**
+ * Resolve the CLI version from the nearest package.json above this module.
+ *
+ * A static `import "../../package.json"` only works for one of the two
+ * layouts the CLI runs in: `src/bin/cli.ts` under ts-node, or the shipped
+ * `build/src/bin/cli.js` (one directory deeper). This lookup works for both,
+ * so the build does not need to copy package.json into build/.
+ */
+function readVersion(): string {
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(dir, "package.json");
+    if (existsSync(candidate)) {
+      try {
+        const pkg = JSON.parse(readFileSync(candidate, "utf8")) as {
+          version?: string;
+        };
+        return pkg.version ?? "0.0.0";
+      } catch {
+        return "0.0.0";
+      }
+    }
+    dir = path.dirname(dir);
+  }
+  return "0.0.0";
+}
+
+const version = readVersion();
+
+dotenvConfig({ quiet: true });
 
 const formatDetails = {
   json: { extensions: [".json"], description: "JSON translation files" },
@@ -65,9 +91,13 @@ function displayHelp() {
   console.log("");
   console.log("Options:");
   console.log("  --help, -h               Display this help message");
+  console.log("  --version, -v            Print the CLI version and exit");
   console.log("  --list-formats           List all supported file formats");
   console.log(
     "  --json, -j               Output in JSON format (LLM-friendly)",
+  );
+  console.log(
+    "  --debug, -d              Include stack traces in errors (JSON: `stack` field)",
   );
   console.log(
     "  --mode, -m <mode>        Specify the translation mode:file or folder",
@@ -232,6 +262,22 @@ function displayHelp() {
 
 // Define a function to list supported formats
 function listFormats() {
+  if (jsonOutput) {
+    emitJson({
+      command: "list-formats",
+      version,
+      formats: [...supportedFormats].sort().map((format) => {
+        const details = formatDetails[format as keyof typeof formatDetails];
+        return {
+          format,
+          extensions: details?.extensions ?? [],
+          description: details?.description ?? "",
+        };
+      }),
+    });
+    return;
+  }
+
   console.log(`🔨 Auto translate json/xml cli v${version}`);
   console.log("");
   console.log("Supported file formats:");
@@ -291,15 +337,19 @@ const flags = minimist(arguments_, {
     sourceLocale: ["s"],
     format: ["f"],
     help: ["h"],
+    version: ["v"],
     json: ["j"],
+    debug: ["d"],
   },
   string: ["mode", "engine", "sourceLocale", "format"],
   boolean: [
     "keepTranslations",
     "keepExtraTranslations",
     "help",
+    "version",
     "list-formats",
     "json",
+    "debug",
   ],
   default: {
     engine: "aws",
@@ -310,14 +360,162 @@ const flags = minimist(arguments_, {
     json: false,
   },
 });
-console.log(c.green(`🔨 Auto translate json cli v${version}`));
 
+// ---------------------------------------------------------------------------
+// Output plumbing
+//
+// `--json` promises a single machine-readable document on stdout, so every
+// exit path goes through `exitWithError()` / `exitCleanly()`:
+//   * human output is buffered into `logs` while JSON mode is active,
+//   * stdout is drained before exiting (process.exit() truncates pipe output),
+//   * failures emit the same envelope shape as successes.
+// ---------------------------------------------------------------------------
+
+type LogLine = {
+  type: "log" | "warn" | "error";
+  message: string;
+  timestamp: number;
+};
+
+const nativeConsole = {
+  log: console.log.bind(console),
+  warn: console.warn.bind(console),
+  error: console.error.bind(console),
+};
+
+const capturedLogs: LogLine[] = [];
+let jsonOutput = false;
+
+/** Strip ANSI escapes so captured log lines stay valid JSON text. */
+function stripAnsi(value: string): string {
+  // eslint-disable-next-line no-control-regex -- ANSI escapes
+  return value.replace(/\u001B\[[0-9;]*m/g, "");
+}
+
+function stringifyArg(arg: unknown): string {
+  if (typeof arg === "string") {
+    return stripAnsi(arg);
+  }
+  if (arg instanceof Error) {
+    return stripAnsi(arg.message);
+  }
+  try {
+    return stripAnsi(JSON.stringify(arg) ?? String(arg));
+  } catch {
+    return stripAnsi(String(arg));
+  }
+}
+
+function captureConsoleOutput(): void {
+  jsonOutput = true;
+  const record =
+    (type: LogLine["type"]) =>
+    (...args: unknown[]): void => {
+      capturedLogs.push({
+        type,
+        message: args.map(stringifyArg).join(" "),
+        timestamp: Date.now(),
+      });
+    };
+  console.log = record("log");
+  console.warn = record("warn");
+  console.error = record("error");
+}
+
+function restoreConsole(): void {
+  console.log = nativeConsole.log;
+  console.warn = nativeConsole.warn;
+  console.error = nativeConsole.error;
+}
+
+/** process.exit() drops buffered pipe output; write the document synchronously. */
+function writeStdout(text: string): void {
+  const payload = text.endsWith("\n") ? text : `${text}\n`;
+  try {
+    writeSync(1, payload);
+  } catch {
+    // Fall back to the stream if the descriptor cannot be written directly.
+    process.stdout.write(payload);
+  }
+}
+
+function currentInput(): Record<string, unknown> {
+  return {
+    path: inputPath ? path.join(process.cwd(), inputPath) : null,
+    mode,
+    engine,
+    sourceLocale,
+    format: format || "auto",
+    keepTranslations,
+    keepExtraTranslations,
+  };
+}
+
+function emitJson(payload: Record<string, unknown>): void {
+  restoreConsole();
+  writeStdout(JSON.stringify(payload, null, 2));
+}
+
+/**
+ * The single failure path: a JSON envelope in --json mode, coloured text
+ * otherwise. Always exits with status 1.
+ */
+function exitWithError(
+  message: string,
+  hints: string[] = [],
+  extra: Record<string, unknown> = {},
+): never {
+  if (jsonOutput) {
+    const payload: Record<string, unknown> = {
+      command: "translate",
+      version,
+      timestamp: new Date().toISOString(),
+      input: currentInput(),
+      status: "error",
+      error: message,
+      ...extra,
+      logs: capturedLogs,
+    };
+    if (hints.length > 0) {
+      payload.hints = hints;
+    }
+    emitJson(payload);
+  } else {
+    nativeConsole.error(c.red(`❌ ${message}`));
+    for (const hint of hints) {
+      nativeConsole.error(c.yellow(`💡 ${hint}`));
+    }
+    if (debug && extra.stack) {
+      nativeConsole.error(extra.stack);
+    }
+  }
+  process.exit(1);
+}
+
+// Keep stdout parseable in --json mode: the machine-readable result is the
+// only thing that may go to stdout there.
 if (flags.help) {
   displayHelp();
   process.exit(0);
 }
 
+if (flags.version) {
+  // Machine-readable when combined with --json, human-readable otherwise.
+  console.log(
+    flags.json ? JSON.stringify({ command: "version", version }) : version,
+  );
+  process.exit(0);
+}
+
+if (!flags.json) {
+  console.log(c.green(`🔨 Auto translate json cli v${version}`));
+}
+
 if (flags["list-formats"]) {
+  // Capture before printing so the JSON listing goes through emitJson().
+  if (flags.json) {
+    captureConsoleOutput();
+  }
   listFormats();
   process.exit(0);
 }
@@ -331,27 +529,30 @@ const {
   keepExtraTranslations,
   format,
   json,
+  debug,
 } = flags;
+
+if (json) {
+  captureConsoleOutput();
+}
 
 // Validate input path
 if (!inputPath) {
-  console.error(c.red("❌ Input path is required"));
-  console.error(c.yellow("💡 Usage: atj [options] <inputPath>"));
-  process.exit(1);
+  exitWithError("Input path is required", ["Usage: atj [options] <inputPath>"]);
 }
 
 // Validate format if specified
 if (format && !supportedFormats.includes(format)) {
-  console.error(c.red(`❌ Unsupported format: ${format}`));
-  console.error(c.yellow("💡 Use --list-formats to see all supported formats"));
-  process.exit(1);
+  exitWithError(`Unsupported format: ${format}`, [
+    "Use --list-formats to see all supported formats",
+  ]);
 }
 
 // Validate mode
 if (mode && !["file", "folder"].includes(mode)) {
-  console.error(c.red(`❌ Invalid mode: ${mode}`));
-  console.error(c.yellow("💡 Mode must be either 'file' or 'folder'"));
-  process.exit(1);
+  exitWithError(`Invalid mode: ${mode}`, [
+    "Mode must be either 'file' or 'folder'",
+  ]);
 }
 
 // Validate engine
@@ -366,15 +567,14 @@ const validEngines = [
   "huggingface-local",
 ];
 if (engine && !validEngines.includes(engine)) {
-  console.error(c.red(`❌ Invalid engine: ${engine}`));
-  console.error(c.yellow(`💡 Supported engines: ${validEngines.join(", ")}`));
-  process.exit(1);
+  exitWithError(`Invalid engine: ${engine}`, [
+    `Supported engines: ${validEngines.join(", ")}`,
+  ]);
 }
 
 // Check if input path exists
 if (!existsSync(inputPath)) {
-  console.error(c.red(`❌ Input path does not exist: ${inputPath}`));
-  process.exit(1);
+  exitWithError(`Input path does not exist: ${inputPath}`);
 }
 
 const config: Configuration = {} as Configuration;
@@ -384,20 +584,13 @@ switch (engine) {
   case "google": {
     const googleApiKey = process.env.ATJ_GOOGLE_API_KEY;
     if (!googleApiKey) {
-      console.error(
-        c.red(
-          "❌ Google API key not found in environment variable ATJ_GOOGLE_API_KEY",
-        ),
+      exitWithError(
+        "Google API key not found in environment variable ATJ_GOOGLE_API_KEY",
+        [
+          "Get API key: https://cloud.google.com/translate/docs/setup",
+          "Set ATJ_GOOGLE_API_KEY in .env file or environment",
+        ],
       );
-      console.error(
-        c.yellow(
-          "💡 Get API key: https://cloud.google.com/translate/docs/setup",
-        ),
-      );
-      console.error(
-        c.yellow("💡 Set ATJ_GOOGLE_API_KEY in .env file or environment"),
-      );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "google",
@@ -410,12 +603,9 @@ switch (engine) {
     const awsSecretAccessKey = process.env.ATJ_AWS_SECRET_ACCESS_KEY;
     const awsRegion = process.env.ATJ_AWS_REGION;
     if (!awsAccessKeyId || !awsSecretAccessKey || !awsRegion) {
-      console.error(
-        c.red(
-          "❌ AWS credentials not found in environment variables ATJ_AWS_ACCESS_KEY_ID, ATJ_AWS_SECRET_ACCESS_KEY, ATJ_AWS_REGION",
-        ),
+      exitWithError(
+        "AWS credentials not found in environment variables ATJ_AWS_ACCESS_KEY_ID, ATJ_AWS_SECRET_ACCESS_KEY, ATJ_AWS_REGION",
       );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "aws",
@@ -429,12 +619,9 @@ switch (engine) {
     const azureSecretKey = process.env.ATJ_AZURE_SECRET_KEY;
     const azureRegion = process.env.ATJ_AZURE_REGION;
     if (!azureSecretKey || !azureRegion) {
-      console.error(
-        c.red(
-          "❌ Azure credentials not found in environment variables ATJ_AZURE_SECRET_KEY, ATJ_AZURE_REGION",
-        ),
+      exitWithError(
+        "Azure credentials not found in environment variables ATJ_AZURE_SECRET_KEY, ATJ_AZURE_REGION",
       );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "azure",
@@ -446,27 +633,14 @@ switch (engine) {
   case "openai": {
     const openaiApiKey = process.env.ATJ_OPEN_AI_SECRET_KEY;
     if (!openaiApiKey) {
-      console.error(
-        c.red(
-          "❌ OpenAI API key not found in environment variable ATJ_OPEN_AI_SECRET_KEY",
-        ),
+      exitWithError(
+        "OpenAI API key not found in environment variable ATJ_OPEN_AI_SECRET_KEY",
+        [
+          "For OpenAI: Set ATJ_OPEN_AI_SECRET_KEY to your OpenAI API key",
+          "For local Ollama: Set ATJ_OPEN_AI_SECRET_KEY to 'ollama' and ATJ_OPEN_AI_BASE_URL to 'http://localhost:11434'",
+          "Example for Ollama: ATJ_OPEN_AI_SECRET_KEY=ollama ATJ_OPEN_AI_BASE_URL=http://localhost:11434",
+        ],
       );
-      console.error(
-        c.yellow(
-          "💡 For OpenAI: Set ATJ_OPEN_AI_SECRET_KEY to your OpenAI API key",
-        ),
-      );
-      console.error(
-        c.yellow(
-          "💡 For local Ollama: Set ATJ_OPEN_AI_SECRET_KEY to 'ollama' and ATJ_OPEN_AI_BASE_URL to 'http://localhost:11434'",
-        ),
-      );
-      console.error(
-        c.yellow(
-          "💡 Example for Ollama: ATJ_OPEN_AI_SECRET_KEY=ollama ATJ_OPEN_AI_BASE_URL=http://localhost:11434",
-        ),
-      );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "openai",
@@ -487,12 +661,9 @@ switch (engine) {
   case "deepLPro": {
     const deepLProSecretKey = process.env.ATJ_DEEPL_PRO_SECRET_KEY;
     if (!deepLProSecretKey) {
-      console.log(
-        c.red(
-          "❌ DeepL pro api key not found in environment variable ATJ_DEEPL_PRO_SECRET_KEY",
-        ),
+      exitWithError(
+        "DeepL pro api key not found in environment variable ATJ_DEEPL_PRO_SECRET_KEY",
       );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "deepLPro",
@@ -503,12 +674,9 @@ switch (engine) {
   case "deepLFree": {
     const deepLFreeSecretKey = process.env.ATJ_DEEPL_FREE_SECRET_KEY;
     if (!deepLFreeSecretKey) {
-      console.error(
-        c.red(
-          "❌ DeepL free api key not found in environment variable ATJ_DEEPL_FREE_SECRET_KEY",
-        ),
+      exitWithError(
+        "DeepL free api key not found in environment variable ATJ_DEEPL_FREE_SECRET_KEY",
       );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "deepLFree",
@@ -519,12 +687,9 @@ switch (engine) {
   case "huggingface": {
     const huggingFaceApiKey = process.env.ATJ_HUGGING_FACE_API_KEY;
     if (!huggingFaceApiKey) {
-      console.error(
-        c.red(
-          "❌ Hugging Face API key not found in environment variable ATJ_HUGGING_FACE_API_KEY",
-        ),
+      exitWithError(
+        "Hugging Face API key not found in environment variable ATJ_HUGGING_FACE_API_KEY",
       );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "huggingface",
@@ -539,27 +704,14 @@ switch (engine) {
   case "huggingface-local": {
     const huggingFaceLocalModel = process.env.ATJ_HUGGING_FACE_LOCAL_MODEL;
     if (!huggingFaceLocalModel) {
-      console.error(
-        c.red(
-          "❌ Hugging Face local model not found in environment variable ATJ_HUGGING_FACE_LOCAL_MODEL",
-        ),
+      exitWithError(
+        "Hugging Face local model not found in environment variable ATJ_HUGGING_FACE_LOCAL_MODEL",
+        [
+          "Set ATJ_HUGGING_FACE_LOCAL_MODEL in .env file or environment",
+          "Example: ATJ_HUGGING_FACE_LOCAL_MODEL=Xenova/opus-mt-en-fr",
+          "Available models: https://huggingface.co/models?pipeline_tag=translation",
+        ],
       );
-      console.error(
-        c.yellow(
-          "💡 Set ATJ_HUGGING_FACE_LOCAL_MODEL in .env file or environment",
-        ),
-      );
-      console.error(
-        c.yellow(
-          "💡 Example: ATJ_HUGGING_FACE_LOCAL_MODEL=Xenova/opus-mt-en-fr",
-        ),
-      );
-      console.error(
-        c.yellow(
-          "💡 Available models: https://huggingface.co/models?pipeline_tag=translation",
-        ),
-      );
-      process.exit(1);
     }
     config.translationKeyInfo = {
       kind: "huggingface-local",
@@ -568,8 +720,7 @@ switch (engine) {
     break;
   }
   default:
-    console.error(c.red(`❌ Engine ${engine} not supported`));
-    process.exit(1);
+    exitWithError(`Engine ${engine} not supported`);
 }
 
 if (process.env.ATJ_START_DELIMITER) {
@@ -594,130 +745,50 @@ async function main() {
   const { translate } = await import("../lib.js");
 
   const sourcePath = path.join(process.cwd(), inputPath);
+  const startTime = Date.now();
 
-  if (json) {
-    // JSON output mode - capture console output
-    const originalConsoleLog = console.log;
-    const originalConsoleError = console.error;
-    const originalConsoleWarn = console.warn;
-
-    const logs: Array<{ type: string; message: string; timestamp: number }> =
-      [];
-
-    console.log = (...args) => {
-      logs.push({
-        type: "log",
-        message: args
-          .map((arg) =>
-            typeof arg === "object" ? JSON.stringify(arg) : String(arg),
-          )
-          .join(" "),
-        timestamp: Date.now(),
-      });
-    };
-
-    console.error = (...args) => {
-      logs.push({
-        type: "error",
-        message: args
-          .map((arg) =>
-            typeof arg === "object" ? JSON.stringify(arg) : String(arg),
-          )
-          .join(" "),
-        timestamp: Date.now(),
-      });
-    };
-
-    console.warn = (...args) => {
-      logs.push({
-        type: "warn",
-        message: args
-          .map((arg) =>
-            typeof arg === "object" ? JSON.stringify(arg) : String(arg),
-          )
-          .join(" "),
-        timestamp: Date.now(),
-      });
-    };
-
-    const startTime = Date.now();
-
-    try {
-      await translate(sourcePath, config);
-      const endTime = Date.now();
-
-      const result = {
-        command: "translate",
-        version,
-        timestamp: new Date().toISOString(),
-        input: {
-          path: sourcePath,
-          mode,
-          engine,
-          sourceLocale,
-          format: format || "auto",
-          keepTranslations,
-          keepExtraTranslations,
-        },
-        performance: {
-          startTime,
-          endTime,
-          totalMs: endTime - startTime,
-        },
-        logs,
-        status: "success",
-        message: "Translation completed successfully",
-      };
-
-      // Restore console
-      console.log = originalConsoleLog;
-      console.error = originalConsoleError;
-      console.warn = originalConsoleWarn;
-
-      console.log(JSON.stringify(result, null, 2));
-    } catch (error) {
-      const errorTime = Date.now();
-
-      const result = {
-        command: "translate",
-        version,
-        timestamp: new Date().toISOString(),
-        input: {
-          path: sourcePath,
-          mode,
-          engine,
-          sourceLocale,
-          format: format || "auto",
-          keepTranslations,
-          keepExtraTranslations,
-        },
-        performance: {
-          startTime,
-          errorTime,
-          totalMs: errorTime - startTime,
-        },
-        logs,
-        status: "error",
-        error: error instanceof Error ? error.message : String(error),
-        stack: error instanceof Error ? error.stack : undefined,
-      };
-
-      // Restore console
-      console.log = originalConsoleLog;
-      console.error = originalConsoleError;
-      console.warn = originalConsoleWarn;
-
-      console.log(JSON.stringify(result, null, 2));
-      process.exit(1);
-    }
-  } else {
+  if (!json) {
     // Normal output mode
     console.log(c.green(`🌐 Translating ${sourcePath}`));
+  }
+
+  try {
     await translate(sourcePath, config);
+  } catch (error) {
+    const errorTime = Date.now();
+    exitWithError(error instanceof Error ? error.message : String(error), [], {
+      performance: {
+        startTime,
+        errorTime,
+        totalMs: errorTime - startTime,
+      },
+      ...(debug && error instanceof Error ? { stack: error.stack } : {}),
+    });
+  }
+
+  if (json) {
+    const endTime = Date.now();
+    emitJson({
+      command: "translate",
+      version,
+      timestamp: new Date().toISOString(),
+      input: currentInput(),
+      performance: {
+        startTime,
+        endTime,
+        totalMs: endTime - startTime,
+      },
+      logs: capturedLogs,
+      status: "success",
+      message: "Translation completed successfully",
+    });
   }
 }
 
 main().catch((error) => {
-  console.error(c.red("❌ Translate error:\n"), error);
-  process.exit(1);
+  exitWithError(
+    error instanceof Error ? error.message : String(error),
+    [],
+    error instanceof Error && debug ? { stack: error.stack } : {},
+  );
 });

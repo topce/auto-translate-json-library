@@ -432,4 +432,129 @@ describe('CLI Integration Tests', () => {
       expect(result.stdout).toMatch(/Auto translate json cli v\d+\.\d+\.\d+/);
     });
   });
+
+  describe('JSON Output Contract', () => {
+    const parseJson = (stdout: string): Record<string, any> => {
+      // Every --json invocation must produce exactly one parseable document.
+      expect(() => JSON.parse(stdout)).not.toThrow();
+      return JSON.parse(stdout);
+    };
+
+    it('prints version as JSON with --json --version', async () => {
+      const result = await runCLI(['--json', '--version']);
+
+      expect(result.exitCode).toBe(0);
+      const payload = parseJson(result.stdout);
+      expect(payload.command).toBe('version');
+      expect(payload.version).toMatch(/^\d+\.\d+\.\d+/);
+    });
+
+    it('prints the format list as JSON with --json --list-formats', async () => {
+      const result = await runCLI(['--json', '--list-formats']);
+
+      expect(result.exitCode).toBe(0);
+      const payload = parseJson(result.stdout);
+      expect(payload.command).toBe('list-formats');
+      expect(Array.isArray(payload.formats)).toBe(true);
+      const json = payload.formats.find((f: any) => f.format === 'json');
+      expect(json.extensions).toContain('.json');
+    });
+
+    it('emits a JSON error envelope when credentials are missing', async () => {
+      fs.writeFileSync(path.join(testDir, 'json-creds.json'), '{"a": "b"}');
+
+      const result = await runCLI(
+        ['--json', '--engine', 'openai', 'json-creds.json'],
+        { env: { ...process.env, NODE_ENV: 'test', ATJ_OPEN_AI_SECRET_KEY: '' } },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).not.toContain('❌');
+
+      const payload = parseJson(result.stdout);
+      expect(payload.status).toBe('error');
+      expect(payload.command).toBe('translate');
+      expect(payload.error).toContain('ATJ_OPEN_AI_SECRET_KEY');
+      expect(Array.isArray(payload.hints)).toBe(true);
+      expect(payload.hints.length).toBeGreaterThan(0);
+      expect(Array.isArray(payload.logs)).toBe(true);
+      expect(payload.input).toMatchObject({ engine: 'openai', mode: 'file' });
+    });
+
+    it('emits a JSON error envelope for a missing input path', async () => {
+      const result = await runCLI(['--json', 'does-not-exist.json']);
+
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson(result.stdout);
+      expect(payload.status).toBe('error');
+      expect(payload.error).toContain('does not exist');
+    });
+
+    it('emits a JSON error envelope for an invalid engine', async () => {
+      fs.writeFileSync(path.join(testDir, 'json-engine.json'), '{"a": "b"}');
+
+      const result = await runCLI([
+        '--json',
+        '--engine',
+        'nope',
+        'json-engine.json',
+      ]);
+
+      expect(result.exitCode).toBe(1);
+      const payload = parseJson(result.stdout);
+      expect(payload.status).toBe('error');
+      expect(payload.error).toContain('Invalid engine');
+      expect(payload.hints.join(' ')).toContain('Supported engines');
+    });
+
+    it('keeps stdout free of ANSI escapes in JSON mode', async () => {
+      const result = await runCLI(['--json', '--engine', 'nope', 'x.json']);
+
+      const payload = parseJson(result.stdout);
+      expect(JSON.stringify(payload)).not.toMatch(/\u001B\[/);
+    });
+
+    it('still prints human guidance to stderr without --json', async () => {
+      fs.writeFileSync(path.join(testDir, 'text-creds.json'), '{"a": "b"}');
+
+      const result = await runCLI(['--engine', 'openai', 'text-creds.json'], {
+        env: { ...process.env, NODE_ENV: 'test', ATJ_OPEN_AI_SECRET_KEY: '' },
+      });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain('❌');
+      expect(result.stderr).toContain('💡');
+      expect(result.stdout).not.toContain('"status"');
+    });
+
+    it('emits a JSON success envelope with logs and timing', async () => {
+      const successDir = path.join(testDir, 'json-success');
+      fs.mkdirSync(successDir, { recursive: true });
+      fs.writeFileSync(path.join(successDir, 'en.json'), '{"greeting": "Hello"}');
+      fs.writeFileSync(path.join(successDir, 'es.json'), '{"greeting": ""}');
+
+      // The provider is unreachable; the library recovers per-locale, but the
+      // CLI must still emit one well-formed success document.
+      const result = await runCLI(
+        ['--json', '--engine', 'openai', 'json-success/en.json'],
+        {
+          env: {
+            ...process.env,
+            NODE_ENV: 'test',
+            ATJ_OPEN_AI_SECRET_KEY: 'ollama',
+            ATJ_OPEN_AI_BASE_URL: 'http://127.0.0.1:1/v1',
+          },
+        },
+      );
+
+      expect(result.exitCode).toBe(0);
+      const payload = parseJson(result.stdout);
+      expect(payload.status).toBe('success');
+      expect(payload.command).toBe('translate');
+      expect(payload.input.path).toContain('json-success/en.json');
+      expect(payload.performance.totalMs).toBeGreaterThanOrEqual(0);
+      expect(payload.logs.length).toBeGreaterThan(0);
+      expect(payload.message).toContain('successfully');
+    }, 30000);
+  });
 });
