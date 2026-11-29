@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-11-29
+
+### 🔒 Security & Dependency Updates
+
+All open Dependabot alerts resolved (0 remaining) and `npm audit` now reports **0 vulnerabilities**.
+
+#### Updated Dependencies
+- **axios**: `1.19.0` → `1.21.1` (with `follow-redirects` `1.16.0` → `1.16.3`)
+- **fast-xml-parser**: `5.10.1` → `5.12.1`
+- **js-yaml**: `4.3.1` → `4.3.2` (dev transitive copy `3.15.1` → `3.15.2`)
+- **sharp**: `0.35.3` → `0.35.6`
+- **@huggingface/transformers**: `4.2.0` → `4.3.2` (removes the second, vulnerable `sharp@0.34.5` copy)
+- **deepl-node**: `1.27.0` → `1.28.1` (security release: `adm-zip@0.6.1`, `axios@1.20.0`)
+- **adm-zip**: `0.5.18` → `0.6.1` (transitive)
+- **handlebars**: `4.7.9` → `4.7.10` (dev, transitive)
+- **brace-expansion**: `1.1.18` / `2.1.4` → `1.1.22` / `2.1.8` (dev, transitive)
+- **@grpc/grpc-js**: `1.14.4` → `1.14.7` (transitive)
+
+#### Overrides
+- `glob@^10` → `^14.0.6`: Jest 30 and `google-gax`'s `rimraf` pin `glob ^10`, which has no patched release for GHSA-3g3m-2fjr-6pw4. `glob@14` still exposes the `glob.sync` API Jest uses and pulls patched `minimatch@11.0.9`. Remove this override once Jest and `google-gax` widen their ranges.
+
+#### Verification
+- `npm audit`: 0 vulnerabilities
+- None of the 48 Dependabot alert ranges match an installed version
+- `npm run build` (tsc) succeeds
+- All 478 tests pass (12 suites)
+
 ## [2.3.1] - 2026-07-31
 
 ### 🐛 Dot-Key Collision Fix (JSON & YAML)
